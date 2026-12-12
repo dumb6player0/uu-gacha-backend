@@ -1,0 +1,480 @@
+/* ======================================================================
+   UU Gacha — optional Discord OAuth backend (zero dependencies, Node 18+)
+   ----------------------------------------------------------------------
+   Run:  node discord-server.js        (after setting the env vars below)
+   Serves this folder's game statically AND the Discord login endpoints:
+     GET  /api/discord/login     -> redirects to Discord's consent screen
+     GET  /api/discord/callback  -> exchanges the code (server-side only,
+                                    using your CLIENT SECRET), sets a
+                                    signed httpOnly session cookie, and
+                                    redirects back to /#accounts
+     GET  /api/discord/me        -> { user } when signed in, else 401
+     POST /api/discord/logout    -> clears the session cookie
+   The client secret NEVER touches the browser. See DISCORD_SETUP.md.
+   ====================================================================== */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+// Optional: load KEY=value lines from a .env file next to this script,
+// so you don't have to set PowerShell env vars every time. Real env vars win.
+try {
+  const envPath = path.join(__dirname, '.env');
+  if (fs.existsSync(envPath)) {
+    for (const line of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+      const m = line.match(/^\s*([\w.]+)\s*=\s*(.*)?\s*$/);
+      if (m && process.env[m[1]] === undefined) process.env[m[1]] = (m[2] || '').replace(/^["']|["']$/g, '');
+    }
+    console.log('[discord] loaded .env file');
+  }
+} catch (e) { console.warn('[discord] could not read .env:', e.message); }
+
+const PORT = parseInt(process.env.PORT || '3000', 10);
+const CLIENT_ID = process.env.DISCORD_CLIENT_ID || '';
+const CLIENT_SECRET = process.env.DISCORD_CLIENT_SECRET || '';
+const SESSION_SECRET = process.env.SESSION_SECRET || CLIENT_SECRET; // signs the session cookie
+const ROOT = __dirname;
+
+if (!CLIENT_ID || !CLIENT_SECRET) {
+  console.warn('[discord] WARNING: DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET not set — Discord login disabled. See DISCORD_SETUP.md');
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.json': 'application/json',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif', '.svg': 'image/svg+xml', '.ttf': 'font/ttf',
+  '.ico': 'image/x-icon', '.md': 'text/plain; charset=utf-8',
+};
+
+/* ---------- Friends (keyed by Discord user ID, stored in friends.json) ----------
+   Edges are mutual: friendsDB[a][b] and friendsDB[b][a] both exist, each
+   holding a { username, avatar } snapshot of the other side. */
+const FRIENDS_FILE = path.join(__dirname, 'friends.json');
+// File shape: { edges:    { [userId]: { [friendId]: {username, avatar} } },
+//               profiles: { [userId]: {username, avatar} },
+//               seenUsers: { [userId]: firstLoginTimestamp },
+//               invites:   { [inviteeId]: { inviterId, at } },   // one paid invite per invitee, ever
+//               inviteBalances: { [inviterId]: unclaimedGems } }
+// (Older shapes — bare edges, or without the invite fields — load fine;
+// missing fields default to empty.)
+let friendsDB = {};
+let userProfiles = {};
+let seenUsers = {};
+let inviteClaims = {};
+let inviteBalances = {};
+const INVITE_REWARD = 500;
+try {
+  const parsed = JSON.parse(fs.readFileSync(FRIENDS_FILE, 'utf8')) || {};
+  if (parsed && parsed.edges) {
+    friendsDB = parsed.edges; userProfiles = parsed.profiles || {};
+    seenUsers = parsed.seenUsers || {}; inviteClaims = parsed.invites || {}; inviteBalances = parsed.inviteBalances || {};
+  } else {
+    friendsDB = parsed; // legacy bare-edges file
+  }
+} catch (e) { /* first run: no file yet */ }
+
+function saveFriendsDB() {
+  try {
+    fs.writeFileSync(FRIENDS_FILE, JSON.stringify(
+      { edges: friendsDB, profiles: userProfiles, seenUsers, invites: inviteClaims, inviteBalances }, null, 2));
+  } catch (e) { console.error('[friends] could not save friends.json:', e.message); }
+}
+
+// Record/refresh a user's public profile (username + avatar) at Discord login.
+// Returns true the FIRST time this Discord ID is ever seen by the server —
+// used to decide whether a Discord login is a genuinely new player.
+function rememberUser(user) {
+  if (!user || !user.id) return false;
+  const isNew = !seenUsers[user.id];
+  const prev = userProfiles[user.id];
+  const next = { username: user.username, avatar: user.avatar || '' };
+  if (isNew || !prev || prev.username !== next.username || prev.avatar !== next.avatar) {
+    if (isNew) seenUsers[user.id] = Date.now();
+    userProfiles[user.id] = next;
+    saveFriendsDB();
+  }
+  return isNew;
+}
+
+function addFriendship(aUser, bUser) {
+  friendsDB[aUser.id] = friendsDB[aUser.id] || {};
+  friendsDB[bUser.id] = friendsDB[bUser.id] || {};
+  friendsDB[aUser.id][bUser.id] = { username: bUser.username, avatar: bUser.avatar || '' };
+  friendsDB[bUser.id][aUser.id] = { username: aUser.username, avatar: aUser.avatar || '' };
+  saveFriendsDB();
+}
+
+function removeFriendship(aId, bId) {
+  if (friendsDB[aId]) delete friendsDB[aId][bId];
+  if (friendsDB[bId]) delete friendsDB[bId][aId];
+  saveFriendsDB();
+}
+
+// Resolve a Discord user snapshot: profiles registry first, then existing
+// friend snapshots, else via the Discord API (needs DISCORD_BOT_TOKEN).
+async function findUserSnapshot(id) {
+  if (userProfiles[id]) return { id, username: userProfiles[id].username, avatar: userProfiles[id].avatar || '' };
+  for (const list of Object.values(friendsDB)) {
+    if (list && list[id]) return { id, username: list[id].username, avatar: list[id].avatar || '' };
+  }
+  if (process.env.DISCORD_BOT_TOKEN) {
+    try {
+      const r = await fetch(`https://discord.com/api/users/${id}`, {
+        headers: { Authorization: `Bot ${process.env.DISCORD_BOT_TOKEN}` },
+      });
+      if (r.ok) {
+        const p = await r.json();
+        const snap = { id: p.id, username: p.username, avatar: avatarUrl(p) };
+        rememberUser(snap);
+        return snap;
+      }
+    } catch (e) { /* fall through to null */ }
+  }
+  return null;
+}
+
+function readJsonBody(req) {
+  return new Promise(resolve => {
+    let raw = '';
+    req.on('data', c => { raw += c; if (raw.length > 10000) req.destroy(); });
+    req.on('end', () => {
+      try { resolve(JSON.parse(raw || '{}')); } catch (e) { resolve({}); }
+    });
+  });
+}
+
+function parseCookies(req) {
+  const out = {};
+  (req.headers.cookie || '').split(';').forEach(part => {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  });
+  return out;
+}
+
+function b64url(buf) {
+  return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/* Cross-origin support: when the game is served from a different origin
+   (e.g. GitHub Pages) than this backend, fetches carry credentials and the
+   session cookie must be Secure + SameSite=None. Configure the game's
+   origin(s) via ALLOWED_ORIGINS (comma-separated). Empty = same-origin only. */
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+const CROSS_SITE = ALLOWED_ORIGINS.length > 0;
+const COOKIE_ATTRS = CROSS_SITE ? '; Secure; SameSite=None' : '; SameSite=Lax';
+
+function corsOrigin(req) {
+  const origin = req.headers.origin || '';
+  return (ALLOWED_ORIGINS.includes(origin) || (!CROSS_SITE && origin)) ? origin : '';
+}
+
+function applyCors(req, res) {
+  const origin = corsOrigin(req);
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Vary', 'Origin');
+  }
+  return !!origin;
+}
+
+function signSession(user) {
+  const payload = b64url(JSON.stringify({ user, exp: Date.now() + 30 * 24 * 3600 * 1000 }));
+  const sig = b64url(crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest());
+  return `${payload}.${sig}`;
+}
+
+// Returns the user object when the session cookie is valid + unexpired.
+function verifySession(value) {
+  if (!value || !SESSION_SECRET) return null;
+  const [payload, sig] = value.split('.');
+  if (!payload || !sig) return null;
+  const expected = b64url(crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest());
+  const a = Buffer.from(sig), b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64').toString('utf8'));
+    return data.exp > Date.now() ? data.user : null;
+  } catch (e) { return null; }
+}
+
+function avatarUrl(user) {
+  if (user.avatar) return `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.png?size=64`;
+  const fallback = user.discriminator && user.discriminator !== '0'
+    ? (parseInt(user.discriminator, 10) % 5)
+    : (parseInt(user.id.slice(-1), 10) % 6);
+  return `https://cdn.discordapp.com/embed/avatars/${fallback}.png`;
+}
+
+function redirectUri(req) {
+  if (process.env.DISCORD_REDIRECT_URI) return process.env.DISCORD_REDIRECT_URI;
+  const proto = req.headers['x-forwarded-proto'] || 'http';
+  return `${proto}://${req.headers.host}/api/discord/callback`;
+}
+
+// Where to send the browser after login/logout: back to the GAME origin.
+// GAME_URL wins; else the Origin/Referer of the login request; else '/'.
+function gameReturnUrl(req) {
+  if (process.env.GAME_URL) return process.env.GAME_URL.replace(/\/+$/, '') + '/#accounts';
+  const fallback = req.headers.origin || req.headers.referer || '';
+  try { return new URL(fallback).origin + '/#accounts'; } catch (e) { return '/#accounts'; }
+}
+
+function sendJson(res, code, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(body);
+}
+
+async function handleDiscord(req, res, url) {
+  applyCors(req, res);
+  const route = url.pathname;
+
+  if (route === '/api/discord/login' && req.method === 'GET') {
+    if (!CLIENT_ID) return sendJson(res, 503, { error: 'Discord OAuth is not configured on the server' });
+    const state = crypto.randomBytes(16).toString('hex');
+    const params = new URLSearchParams({
+      client_id: CLIENT_ID,
+      redirect_uri: redirectUri(req),
+      response_type: 'code',
+      scope: 'identify',
+      state,
+    });
+    applyCors(req, res);
+    res.writeHead(302, {
+      Location: `https://discord.com/oauth2/authorize?${params}`,
+      'Set-Cookie': `oauth_state=${state}; HttpOnly; Path=/api/discord/; Max-Age=600${COOKIE_ATTRS}`,
+    });
+    return res.end();
+  }
+
+  if (route === '/api/discord/callback' && req.method === 'GET') {
+    const code = url.searchParams.get('code');
+    const state = url.searchParams.get('state');
+    const cookies = parseCookies(req);
+    const fail = (why) => {
+      console.error('[discord] callback FAILED:', why,
+        '| redirect_uri sent:', redirectUri(req),
+        '| state matches cookie:', state === cookies.oauth_state,
+        '| code present:', !!code);
+      applyCors(req, res);
+      const sep = gameReturnUrl(req).includes('?') ? '&' : '?';
+      res.writeHead(302, { Location: gameReturnUrl(req).replace('#accounts', sep + 'discord_error=1#accounts') }); res.end();
+    };
+    if (!CLIENT_SECRET) return fail('DISCORD_CLIENT_SECRET is not set on the server');
+    if (!code) return fail('no ?code= in the callback URL (Discord consent denied?');
+    if (!state || state !== cookies.oauth_state) return fail('state mismatch — the oauth_state cookie was missing/expired (did the login happen in the same browser?)');
+    try {
+      const tokenRes = await fetch('https://discord.com/api/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: CLIENT_ID,
+          client_secret: CLIENT_SECRET,
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: redirectUri(req),
+        }),
+      });
+      const tokens = await tokenRes.json();
+      if (!tokens.access_token) return fail(`token exchange rejected (HTTP ${tokenRes.status}): ${JSON.stringify(tokens)}`);
+      const meRes = await fetch('https://discord.com/api/users/@me', {
+        headers: { Authorization: `Bearer ${tokens.access_token}` },
+      });
+      const profile = await meRes.json();
+      if (!profile.id) return fail(`users/@me rejected (HTTP ${meRes.status}): ${JSON.stringify(profile)}`);
+      console.log('[discord] login OK:', profile.username);
+      const user = { id: profile.id, username: profile.username, avatar: avatarUrl(profile) };
+      const wasNewUser = rememberUser(user); // registers profile + first-seen; true only on their first-ever login
+      // Invite reward: register HERE, at the first-seen moment, if this new
+      // player arrived via an invite link (pending_invite cookie). This is
+      // the only place claims are created — exactly once per invitee.
+      let joinedInviter = '';
+      const pendingInviter = cookies.pending_invite || '';
+      if (wasNewUser && /^\d{17,20}$/.test(pendingInviter) && pendingInviter !== user.id && !inviteClaims[user.id]) {
+        inviteClaims[user.id] = { inviterId: pendingInviter, at: Date.now() };
+        inviteBalances[pendingInviter] = (inviteBalances[pendingInviter] || 0) + INVITE_REWARD;
+        joinedInviter = pendingInviter;
+        saveFriendsDB();
+        const inviter = userProfiles[pendingInviter];
+        console.log(`[invites] NEW player ${user.username} joined via invite from ${inviter ? inviter.username : pendingInviter} (+${INVITE_REWARD} pending)`);
+      }
+      const cookieJar = [
+        `oauth_state=; HttpOnly; Path=/api/discord/; Max-Age=0${COOKIE_ATTRS}`,
+        `pending_invite=; HttpOnly; Path=/api/discord/; Max-Age=0${COOKIE_ATTRS}`,
+        `session=${signSession(user)}; HttpOnly; Path=/; Max-Age=${30 * 24 * 3600}${COOKIE_ATTRS}`,
+      ];
+      // Readable (non-HttpOnly) marker so the game can toast "You joined via
+      // X's invite!" — the inviter id only, no secrets.
+      if (joinedInviter) cookieJar.push(`invite_joined=${joinedInviter}; Path=/; Max-Age=300; SameSite=Lax`);
+      applyCors(req, res);
+      // Cross-origin (hosted backend): the game origin can't read cookies set
+      // on the backend domain, so ALSO pass the inviter id as a query param
+      // the frontend checks on load (checkInviteJoinedToast). Same-origin
+      // local play keeps using the readable cookie above.
+      const returnUrl = joinedInviter
+        ? gameReturnUrl(req).replace('#accounts', `?invite_joined=${joinedInviter}#accounts`)
+        : gameReturnUrl(req);
+      res.writeHead(302, { Location: returnUrl, 'Set-Cookie': cookieJar });
+      return res.end();
+    } catch (e) { return fail('exception: ' + (e && e.message)); }
+  }
+
+  if (route === '/api/discord/me' && req.method === 'GET') {
+    const user = verifySession(parseCookies(req).session);
+    if (user) rememberUser(user); // keep the profiles registry fresh
+    return user ? sendJson(res, 200, { user }) : sendJson(res, 401, { user: null });
+  }
+
+  if (route === '/api/discord/logout' && req.method === 'POST') {
+    applyCors(req, res);
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Set-Cookie': `session=; HttpOnly; Path=/; Max-Age=0${COOKIE_ATTRS}`,
+    });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+
+  /* Friends — every route requires a verified Discord session. */
+  if (route === '/api/discord/friends' && req.method === 'GET') {
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in', friends: [] });
+    rememberUser(user);
+    const friends = Object.entries(friendsDB[user.id] || {})
+      .map(([id, f]) => ({ id, username: f.username, avatar: f.avatar || '' }))
+      .sort((a, b) => a.username.localeCompare(b.username));
+    return sendJson(res, 200, { friends });
+  }
+
+  if (route === '/api/discord/friends/add' && req.method === 'POST') {
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in' });
+    rememberUser(user);
+    const { friendId } = await readJsonBody(req);
+    if (!/^\d{17,20}$/.test(String(friendId || ''))) return sendJson(res, 400, { error: 'invalid_id' });
+    if (friendId === user.id) return sendJson(res, 400, { error: 'self' });
+    const target = await findUserSnapshot(friendId);
+    if (!target) return sendJson(res, 404, { error: 'unknown_user' });
+    const already = !!(friendsDB[user.id] && friendsDB[user.id][friendId]);
+    addFriendship(user, target);
+    console.log(`[friends] ${user.username} ${already ? 're-added' : 'added'} ${target.username}`);
+    return sendJson(res, 200, { ok: true, already, friend: target });
+  }
+
+  if (route === '/api/discord/friends/remove' && req.method === 'POST') {
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in' });
+    rememberUser(user);
+    const { friendId } = await readJsonBody(req);
+    if (!/^\d{17,20}$/.test(String(friendId || ''))) return sendJson(res, 400, { error: 'invalid_id' });
+    removeFriendship(user.id, friendId);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  /* Invites — a new player who arrives via an invite link and links Discord
+     earns their inviter INVITE_REWARD gems (collectible via the claim
+     endpoint). Each invitee pays out exactly once, ever: the claim is
+     recorded server-side the moment a brand-new Discord user completes an
+     invite, so clearing browser data can't farm it. */
+  if (route === '/api/discord/invite/pending' && req.method === 'GET') {
+    const inviterId = url.searchParams.get('inviter');
+    if (!/^\d{17,20}$/.test(inviterId || '')) return sendJson(res, 400, { error: 'invalid_id' });
+    res.writeHead(200, {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+      'Set-Cookie': `pending_invite=${inviterId}; HttpOnly; Path=/api/discord/; Max-Age=${30 * 60}${COOKIE_ATTRS}`,
+    });
+    return res.end(JSON.stringify({ ok: true }));
+  }
+
+  // Confirmation only — claims are registered in the OAuth callback at the
+  // user's first-ever login (see above). This endpoint just reports whether
+  // the pending invite cookie matches an already-registered claim, then
+  // consumes the cookie.
+  if (route === '/api/discord/invite/complete' && req.method === 'POST') {
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in' });
+    const inviterId = parseCookies(req).pending_invite || '';
+    res.setHeader('Set-Cookie', `pending_invite=; HttpOnly; Path=/api/discord/; Max-Age=0${COOKIE_ATTRS}`);
+    if (!/^\d{17,20}$/.test(inviterId)) return sendJson(res, 200, { ok: false, reason: 'none' });
+    if (inviterId === user.id) return sendJson(res, 200, { ok: false, reason: 'self' });
+    const claim = inviteClaims[user.id];
+    if (claim && claim.inviterId === inviterId) return sendJson(res, 200, { ok: true, already: true, reward: INVITE_REWARD });
+    return sendJson(res, 200, { ok: false, reason: claim ? 'already_claimed' : 'not_new' });
+  }
+
+  // Public profile lookup (registered users only) — lets the game show
+  // "You joined via @X's invite!". Signed-in session required.
+  if (route.startsWith('/api/discord/user/') && req.method === 'GET') {
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in' });
+    const id = decodeURIComponent(route.slice('/api/discord/user/'.length));
+    if (!/^\d{17,20}$/.test(id)) return sendJson(res, 400, { error: 'invalid_id' });
+    const snap = await findUserSnapshot(id);
+    return snap ? sendJson(res, 200, { user: snap }) : sendJson(res, 404, { error: 'unknown_user' });
+  }
+
+  if (route === '/api/discord/invite/balance' && req.method === 'GET') {
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in', balance: 0 });
+    return sendJson(res, 200, { balance: inviteBalances[user.id] || 0 });
+  }
+
+  if (route === '/api/discord/invite/claim' && req.method === 'POST') {
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in', claimed: 0 });
+    const amount = inviteBalances[user.id] || 0;
+    if (amount > 0) {
+      inviteBalances[user.id] = 0;
+      saveFriendsDB();
+      console.log(`[invites] ${user.username} claimed +${amount} invite gems`);
+    }
+    return sendJson(res, 200, { claimed: amount, balance: 0 });
+  }
+
+  return false; // not a discord route
+}
+
+function serveStatic(req, res, url) {
+  let rel = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
+  // Never serve server-side/private files
+  if (/(^|\/)(discord-server\.js|\.env[^/]*|DISCORD_SETUP\.md|friends\.json)$/.test(rel)) {
+    res.writeHead(404); return res.end('Not found');
+  }
+  const file = path.join(ROOT, path.normalize(rel));
+  if (!file.startsWith(ROOT)) { res.writeHead(403); return res.end('Forbidden'); }
+  fs.readFile(file, (err, data) => {
+    if (err) { res.writeHead(404, { 'Content-Type': 'text/plain' }); return res.end('Not found'); }
+    res.writeHead(200, { 'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream' });
+    res.end(data);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  // CORS preflight (cross-origin hosted backend only matters then).
+  if (req.method === 'OPTIONS' && url.pathname.startsWith('/api/discord/')) {
+    applyCors(req, res);
+    res.writeHead(204); return res.end();
+  }
+  try {
+    if (url.pathname.startsWith('/api/discord/')) {
+      if (await handleDiscord(req, res, url) === false) sendJson(res, 404, { error: 'not found' });
+      return;
+    }
+    serveStatic(req, res, url);
+  } catch (e) {
+    console.error(e);
+    if (!res.headersSent) sendJson(res, 500, { error: 'server error' });
+  }
+});
+
+server.listen(PORT, () => {
+  console.log(`UU Gacha running at http://localhost:${PORT}  (Discord login ${CLIENT_ID ? 'enabled' : 'DISABLED — set DISCORD_CLIENT_ID/SECRET'})`);
+});
