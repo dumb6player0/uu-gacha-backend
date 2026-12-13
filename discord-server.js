@@ -139,6 +139,41 @@ function validCardId(v) {
   return typeof v === 'string' && v.length >= 1 && v.length <= 200 && !/[\x00-\x1f\x7f]/.test(v);
 }
 
+/* ---------- Leaderboard (keyed by Discord user ID, leaderboard.json) ----------
+   Each signed-in player reports a snapshot of their Account Value, total
+   rolls, time played and best roll; the board ranks them by Account Value.
+   Values are client-reported (like the local saves themselves) — this is a
+   friendly ranking board, not an anti-cheat system. */
+const LEADERBOARD_FILE = path.join(__dirname, 'leaderboard.json');
+let leaderboardDB = {};
+try { leaderboardDB = JSON.parse(fs.readFileSync(LEADERBOARD_FILE, 'utf8')) || {}; } catch (e) { /* first run */ }
+function saveLeaderboard() {
+  try { fs.writeFileSync(LEADERBOARD_FILE, JSON.stringify(leaderboardDB, null, 2)); }
+  catch (e) { console.error('[leaderboard] could not save leaderboard.json:', e.message); }
+}
+function cleanStr(v, max) {
+  return typeof v === 'string' ? v.replace(/[\x00-\x1f\x7f]/g, '').slice(0, max) : '';
+}
+function cleanCount(v, max) {
+  const n = Math.floor(Number(v));
+  return Number.isFinite(n) && n >= 0 ? Math.min(n, max) : 0;
+}
+const LEADERBOARD_RARITIES = ['Common', 'Uncommon', 'Rare', 'Epic', 'Legendary', 'Mythic'];
+const LEADERBOARD_EDITIONS = ['Foil', 'Holo', 'FullArt', 'Golden', 'Signed'];
+function cleanBestRoll(b) {
+  if (!b || typeof b !== 'object') return null;
+  const name = cleanStr(b.name, 80);
+  if (!name) return null;
+  const rawImg = typeof b.img === 'string' ? b.img : '';
+  return {
+    name,
+    rarity: LEADERBOARD_RARITIES.includes(b.rarity) ? b.rarity : 'Common',
+    edition: LEADERBOARD_EDITIONS.includes(b.edition) ? b.edition : '',
+    type: cleanStr(b.type, 40),
+    img: rawImg.startsWith('data:') ? '' : cleanStr(rawImg, 300), // long data-URL art isn't stored; the game falls back to type art
+  };
+}
+
 // Record/refresh a user's public profile (username + avatar) at Discord login.
 // Returns true the FIRST time this Discord ID is ever seen by the server —
 // used to decide whether a Discord login is a genuinely new player.
@@ -562,13 +597,44 @@ async function handleDiscord(req, res, url) {
     return sendJson(res, 200, { ok: true, remaining: count });
   }
 
+  /* Leaderboard — ranked by Account Value (see the leaderboardDB block). */
+  if (route === '/api/discord/leaderboard' && req.method === 'GET') {
+    const entries = Object.entries(leaderboardDB)
+      .map(([id, e]) => ({
+        id, username: e.username || 'player', avatar: e.avatar || '',
+        value: e.value || 0, rolls: e.rolls || 0, timeMs: e.timeMs || 0, best: e.best || null,
+      }))
+      .sort((a, b) => (b.value - a.value) || (b.rolls - a.rolls)
+        || (a.username || '').localeCompare(b.username || ''))
+      .slice(0, 100);
+    return sendJson(res, 200, { leaderboard: entries });
+  }
+
+  if (route === '/api/discord/leaderboard/report' && req.method === 'POST') {
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in' });
+    rememberUser(user);
+    const body = await readJsonBody(req);
+    leaderboardDB[user.id] = {
+      username: user.username,
+      avatar: user.avatar || '',
+      value: cleanCount(body.value, 1000000000),
+      rolls: cleanCount(body.rolls, 1000000000),
+      timeMs: cleanCount(body.timeMs, 100 * 365 * 24 * 3600 * 1000),
+      best: cleanBestRoll(body.best),
+      updatedAt: Date.now(),
+    };
+    saveLeaderboard();
+    return sendJson(res, 200, { ok: true });
+  }
+
   return false; // not a discord route
 }
 
 function serveStatic(req, res, url) {
   let rel = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
   // Never serve server-side/private files
-  if (/(^|\/)(discord-server\.js|\.env[^/]*|DISCORD_SETUP\.md|friends\.json|signed_stock\.json)$/.test(rel)) {
+  if (/(^|\/)(discord-server\.js|\.env[^/]*|DISCORD_SETUP\.md|friends\.json|signed_stock\.json|leaderboard\.json)$/.test(rel)) {
     res.writeHead(404); return res.end('Not found');
   }
   const file = path.join(ROOT, path.normalize(rel));
