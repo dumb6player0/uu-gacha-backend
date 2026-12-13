@@ -82,6 +82,27 @@ function saveFriendsDB() {
   } catch (e) { console.error('[friends] could not save friends.json:', e.message); }
 }
 
+/* ---------- Signed-edition limited stock (keyed by card id, signed_stock.json) ----------
+   Shape: { [cardId]: remainingCopies }. Cards never given stock default to 0
+   (no Signed copies exist until the admin sets a number). A Signed roll is
+   only honoured when the signed-in player's claim decrements the stock;
+   at 0 the game downgrades the card to Golden instead.
+   Who may SET stock: a Discord-signed-in user whose Discord ID is listed in
+   the ADMIN_DISCORD_IDS env var (comma-separated). Unset = nobody can set. */
+const SIGNED_STOCK_FILE = path.join(__dirname, 'signed_stock.json');
+let signedStock = {};
+try { signedStock = JSON.parse(fs.readFileSync(SIGNED_STOCK_FILE, 'utf8')) || {}; } catch (e) { /* first run */ }
+const ADMIN_DISCORD_IDS = (process.env.ADMIN_DISCORD_IDS || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+
+function saveSignedStock() {
+  try { fs.writeFileSync(SIGNED_STOCK_FILE, JSON.stringify(signedStock, null, 2)); }
+  catch (e) { console.error('[signed] could not save signed_stock.json:', e.message); }
+}
+function validCardId(v) {
+  return typeof v === 'string' && v.length >= 1 && v.length <= 200 && !/[\x00-\x1f\x7f]/.test(v);
+}
+
 // Record/refresh a user's public profile (username + avatar) at Discord login.
 // Returns true the FIRST time this Discord ID is ever seen by the server —
 // used to decide whether a Discord login is a genuinely new player.
@@ -438,13 +459,54 @@ async function handleDiscord(req, res, url) {
     return sendJson(res, 200, { claimed: amount, balance: 0 });
   }
 
+  /* Signed-edition limited stock (see the signedStock block near the top). */
+  if (route === '/api/discord/signed/stock' && req.method === 'GET') {
+    const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean).slice(0, 500);
+    const stock = {};
+    ids.forEach(id => { if (validCardId(id)) stock[id] = signedStock[id] || 0; });
+    return sendJson(res, 200, { stock });
+  }
+
+  if (route === '/api/discord/signed/claim' && req.method === 'POST') {
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in', ok: false });
+    const body = await readJsonBody(req);
+    const cardId = body.cardId;
+    if (!validCardId(cardId)) return sendJson(res, 400, { error: 'invalid_card', ok: false });
+    const remaining = signedStock[cardId] || 0;
+    if (remaining > 0) {
+      signedStock[cardId] = remaining - 1;
+      saveSignedStock();
+      console.log(`[signed] ${user.username} claimed a Signed "${cardId}" — ${signedStock[cardId]} left`);
+      return sendJson(res, 200, { ok: true, remaining: signedStock[cardId] });
+    }
+    return sendJson(res, 200, { ok: false, remaining: 0 });
+  }
+
+  if (route === '/api/discord/signed/admin-set' && req.method === 'POST') {
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in' });
+    if (!ADMIN_DISCORD_IDS.length) return sendJson(res, 403, { error: 'admin_not_configured' });
+    if (!ADMIN_DISCORD_IDS.includes(user.id)) return sendJson(res, 403, { error: 'not_admin' });
+    const body = await readJsonBody(req);
+    if (!validCardId(body.cardId)) return sendJson(res, 400, { error: 'invalid_card' });
+    const count = Number(body.count);
+    if (!Number.isInteger(count) || count < 0 || count > 1000000) {
+      return sendJson(res, 400, { error: 'invalid_count' });
+    }
+    signedStock[body.cardId] = count;
+    saveSignedStock();
+    console.log(`[signed] admin ${user.username} set Signed stock of "${body.cardId}" to ${count}`);
+    return sendJson(res, 200, { ok: true, remaining: count });
+  }
+
   return false; // not a discord route
 }
 
 function serveStatic(req, res, url) {
   let rel = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
   // Never serve server-side/private files
-  if (/(^|\/)(discord-server\.js|\.env[^/]*|DISCORD_SETUP\.md|friends\.json)$/.test(rel)) {
+  if (/(^|\/)(discord-server\.js|\.env[^/]*|DISCORD_SETUP\.md|friends\.json|signed_stock\.json)$/.test(rel)) {
     res.writeHead(404); return res.end('Not found');
   }
   const file = path.join(ROOT, path.normalize(rel));
