@@ -95,6 +95,42 @@ try { signedStock = JSON.parse(fs.readFileSync(SIGNED_STOCK_FILE, 'utf8')) || {}
 const ADMIN_DISCORD_IDS = (process.env.ADMIN_DISCORD_IDS || '')
   .split(',').map(s => s.trim()).filter(Boolean);
 
+/* ---------- Server admin keys (env ADMIN_KEYS, comma-separated) ----------
+   The Admin dashboard unlock is verified HERE, never in browser code: POST
+   the key to /api/discord/admin/verify and a matched key earns a signed
+   httpOnly `admin` cookie (30 days). Unset = admin login disabled (503).
+   A listed ADMIN_DISCORD_IDS Discord session is also accepted wherever an
+   admin is required (see isServerAdmin). */
+const ADMIN_KEYS = (process.env.ADMIN_KEYS || '')
+  .split(',').map(s => s.trim()).filter(Boolean);
+
+function safeEq(a, b) {
+  const ba = Buffer.from(String(a)), bb = Buffer.from(String(b));
+  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+}
+function signAdmin() {
+  const payload = Buffer.from(JSON.stringify({ admin: true, exp: Date.now() + 30 * 24 * 3600 * 1000 })).toString('base64url');
+  return payload + '.' + crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('base64url');
+}
+function verifyAdmin(val) {
+  if (!val || typeof val !== 'string') return false;
+  const i = val.lastIndexOf('.');
+  if (i < 0) return false;
+  const expect = crypto.createHmac('sha256', SESSION_SECRET).update(val.slice(0, i)).digest('base64url');
+  if (!safeEq(val.slice(i + 1), expect)) return false;
+  try {
+    const d = JSON.parse(Buffer.from(val.slice(0, i), 'base64url').toString('utf8'));
+    return d.admin === true && d.exp > Date.now();
+  } catch (e) { return false; }
+}
+// Admin = valid admin-key cookie, OR a Discord session on ADMIN_DISCORD_IDS.
+function isServerAdmin(req) {
+  if (verifyAdmin(parseCookies(req).admin)) return { ok: true, via: 'key' };
+  const user = verifySession(parseCookies(req).session);
+  if (user && ADMIN_DISCORD_IDS.includes(user.id)) return { ok: true, via: 'discord', user };
+  return { ok: false, user };
+}
+
 function saveSignedStock() {
   try { fs.writeFileSync(SIGNED_STOCK_FILE, JSON.stringify(signedStock, null, 2)); }
   catch (e) { console.error('[signed] could not save signed_stock.json:', e.message); }
@@ -459,6 +495,29 @@ async function handleDiscord(req, res, url) {
     return sendJson(res, 200, { claimed: amount, balance: 0 });
   }
 
+  /* Admin-key login (server-side; keys live only in the ADMIN_KEYS env var). */
+  if (route === '/api/discord/admin/verify' && req.method === 'POST') {
+    if (!ADMIN_KEYS.length) return sendJson(res, 503, { error: 'admin_not_configured' });
+    const body = await readJsonBody(req);
+    const key = typeof body.key === 'string' ? body.key : '';
+    if (!ADMIN_KEYS.some(k => safeEq(k, key))) {
+      console.log('[admin] failed key attempt');
+      return sendJson(res, 401, { error: 'invalid_key' });
+    }
+    console.log('[admin] key accepted — admin cookie issued');
+    res.setHeader('Set-Cookie', `admin=${signAdmin()}; HttpOnly; Path=/; Max-Age=${30 * 24 * 3600}${COOKIE_ATTRS}`);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (route === '/api/discord/admin/me' && req.method === 'GET') {
+    return sendJson(res, 200, { admin: verifyAdmin(parseCookies(req).admin) });
+  }
+
+  if (route === '/api/discord/admin/logout' && req.method === 'POST') {
+    res.setHeader('Set-Cookie', `admin=; HttpOnly; Path=/; Max-Age=0${COOKIE_ATTRS}`);
+    return sendJson(res, 200, { ok: true });
+  }
+
   /* Signed-edition limited stock (see the signedStock block near the top). */
   if (route === '/api/discord/signed/stock' && req.method === 'GET') {
     const ids = (url.searchParams.get('ids') || '').split(',').filter(Boolean).slice(0, 500);
@@ -484,10 +543,13 @@ async function handleDiscord(req, res, url) {
   }
 
   if (route === '/api/discord/signed/admin-set' && req.method === 'POST') {
-    const user = verifySession(parseCookies(req).session);
-    if (!user) return sendJson(res, 401, { error: 'not_signed_in' });
-    if (!ADMIN_DISCORD_IDS.length) return sendJson(res, 403, { error: 'admin_not_configured' });
-    if (!ADMIN_DISCORD_IDS.includes(user.id)) return sendJson(res, 403, { error: 'not_admin' });
+    const adminCheck = isServerAdmin(req);
+    if (!adminCheck.ok) {
+      if (!ADMIN_KEYS.length && !ADMIN_DISCORD_IDS.length) return sendJson(res, 403, { error: 'admin_not_configured' });
+      if (!adminCheck.user) return sendJson(res, 401, { error: 'not_signed_in' });
+      return sendJson(res, 403, { error: 'not_admin' });
+    }
+    const user = adminCheck.user || { username: 'admin-key' };
     const body = await readJsonBody(req);
     if (!validCardId(body.cardId)) return sendJson(res, 400, { error: 'invalid_card' });
     const count = Number(body.count);
