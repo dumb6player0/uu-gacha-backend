@@ -173,6 +173,20 @@ function cleanBestRoll(b) {
     img: rawImg.startsWith('data:') ? '' : cleanStr(rawImg, 300), // long data-URL art isn't stored; the game falls back to type art
   };
 }
+// Equipped achievement tags: achievement ids only (kebab-case), max 1, deduped.
+function cleanAchievements(v) {
+  if (!Array.isArray(v)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of v) {
+    const id = cleanStr(raw, 40);
+    if (!/^[a-z0-9-]{1,40}$/.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= 1) break;
+  }
+  return out;
+}
 
 // Record/refresh a user's public profile (username + avatar) at Discord login.
 // Returns true the FIRST time this Discord ID is ever seen by the server —
@@ -512,6 +526,29 @@ async function handleDiscord(req, res, url) {
     return snap ? sendJson(res, 200, { user: snap }) : sendJson(res, 404, { error: 'unknown_user' });
   }
 
+  // Public player profile (clicking a leaderboard row / friend in the game):
+  // identity + leaderboard snapshot (value/rolls/time/best/achievement tag).
+  // Public like the leaderboard itself — same data the board already shows.
+  if (route.startsWith('/api/discord/profile/') && req.method === 'GET') {
+    const id = decodeURIComponent(route.slice('/api/discord/profile/'.length));
+    if (!/^\d{17,20}$/.test(id)) return sendJson(res, 400, { error: 'invalid_id' });
+    const snap = await findUserSnapshot(id);
+    if (!snap) return sendJson(res, 404, { error: 'unknown_user' });
+    const e = leaderboardDB[id] || {};
+    return sendJson(res, 200, {
+      profile: {
+        id,
+        username: e.username || snap.username,
+        avatar: e.avatar || snap.avatar || '',
+        value: e.value || 0,
+        rolls: e.rolls || 0,
+        timeMs: e.timeMs || 0,
+        best: e.best || null,
+        achievements: Array.isArray(e.achievements) ? e.achievements : [],
+      },
+    });
+  }
+
   if (route === '/api/discord/invite/balance' && req.method === 'GET') {
     const user = verifySession(parseCookies(req).session);
     if (!user) return sendJson(res, 401, { error: 'not_signed_in', balance: 0 });
@@ -603,6 +640,7 @@ async function handleDiscord(req, res, url) {
       .map(([id, e]) => ({
         id, username: e.username || 'player', avatar: e.avatar || '',
         value: e.value || 0, rolls: e.rolls || 0, timeMs: e.timeMs || 0, best: e.best || null,
+        achievements: Array.isArray(e.achievements) ? e.achievements : [],
       }))
       .sort((a, b) => (b.value - a.value) || (b.rolls - a.rolls)
         || (a.username || '').localeCompare(b.username || ''))
@@ -622,6 +660,7 @@ async function handleDiscord(req, res, url) {
       rolls: cleanCount(body.rolls, 1000000000),
       timeMs: cleanCount(body.timeMs, 100 * 365 * 24 * 3600 * 1000),
       best: cleanBestRoll(body.best),
+      achievements: cleanAchievements(body.achievements),
       updatedAt: Date.now(),
     };
     saveLeaderboard();
