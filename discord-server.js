@@ -151,6 +151,13 @@ function saveLeaderboard() {
   try { fs.writeFileSync(LEADERBOARD_FILE, JSON.stringify(leaderboardDB, null, 2)); }
   catch (e) { console.error('[leaderboard] could not save leaderboard.json:', e.message); }
 }
+// Diagnostic note for Render free tier: friends.json / signed_stock.json /
+// leaderboard.json live on the server's ephemeral disk, so they are wiped on
+// every redeploy. Logging the counts at startup makes a reset visible in the
+// Render log — players' spots restore automatically once they log in again.
+console.log('[store] leaderboard:', Object.keys(leaderboardDB).length,
+  '| friends (seen users):', Object.keys(seenUsers).length,
+  '| signed stock cards:', Object.keys(signedStock).length);
 function cleanStr(v, max) {
   return typeof v === 'string' ? v.replace(/[\x00-\x1f\x7f]/g, '').slice(0, max) : '';
 }
