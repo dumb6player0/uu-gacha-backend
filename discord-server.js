@@ -151,13 +151,62 @@ function saveLeaderboard() {
   try { fs.writeFileSync(LEADERBOARD_FILE, JSON.stringify(leaderboardDB, null, 2)); }
   catch (e) { console.error('[leaderboard] could not save leaderboard.json:', e.message); }
 }
+
+/* ---------- Trades (keyed by trade id, trades.json) ----------
+   Player-posted listings (trade offers and want-to-buys). Card ownership
+   lives in each player's browser (localStorage), so a trade listing records
+   what cards each side offers/wants; the actual swap is applied locally when
+   both sides confirm. Listings expire after 5 days. */
+const TRADES_FILE = path.join(__dirname, 'trades.json');
+let tradesDB = {};
+try { tradesDB = JSON.parse(fs.readFileSync(TRADES_FILE, 'utf8')) || {}; } catch (e) { /* first run */ }
+function saveTrades() {
+  try { fs.writeFileSync(TRADES_FILE, JSON.stringify(tradesDB, null, 2)); }
+  catch (e) { console.error('[trades] could not save trades.json:', e.message); }
+}
+const TRADE_EXPIRE_MS = 5 * 24 * 60 * 60 * 1000; // 5 days
+function tradeId() { return 'trade_' + Date.now() + '_' + Math.random().toString(36).slice(2, 10); }
+function cleanTradeCard(c) {
+  if (!c || typeof c !== 'object') return null;
+  const name = cleanStr(c.name, 80);
+  if (!name) return null;
+  return {
+    name, rarity: LEADERBOARD_RARITIES.includes(c.rarity) ? c.rarity : 'Common',
+    edition: LEADERBOARD_EDITIONS.includes(c.edition) ? c.edition : '',
+    type: cleanStr(c.type || '', 40),
+    img: (typeof c.img === 'string' && !c.img.startsWith('data:')) ? cleanStr(c.img, 300) : '',
+  };
+}
+function cleanTradeCards(v) {
+  if (!Array.isArray(v)) return [];
+  const out = [], seen = new Set();
+  for (const c of v) {
+    const cc = cleanTradeCard(c);
+    if (!cc) continue;
+    const key = cc.name + '|' + cc.edition;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cc);
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+function expireTrades() {
+  let changed = false;
+  const now = Date.now();
+  for (const t of Object.values(tradesDB)) {
+    if (t.status === 'open' && now > t.expiresAt) { t.status = 'expired'; changed = true; }
+  }
+  if (changed) saveTrades();
+}
 // Diagnostic note for Render free tier: friends.json / signed_stock.json /
 // leaderboard.json live on the server's ephemeral disk, so they are wiped on
 // every redeploy. Logging the counts at startup makes a reset visible in the
 // Render log — players' spots restore automatically once they log in again.
 console.log('[store] leaderboard:', Object.keys(leaderboardDB).length,
   '| friends (seen users):', Object.keys(seenUsers).length,
-  '| signed stock cards:', Object.keys(signedStock).length);
+  '| signed stock cards:', Object.keys(signedStock).length,
+  '| trades:', Object.keys(tradesDB).length);
 function cleanStr(v, max) {
   return typeof v === 'string' ? v.replace(/[\x00-\x1f\x7f]/g, '').slice(0, max) : '';
 }
@@ -674,13 +723,89 @@ async function handleDiscord(req, res, url) {
     return sendJson(res, 200, { ok: true });
   }
 
+  /* Trades — session required for mutation; GET lists open listings. */
+  if (route === '/api/discord/trades' && req.method === 'GET') {
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in' });
+    expireTrades();
+    const mine = /[?&]mine=1/.test(req.url);
+    const pending = /[?&]pending=1/.test(req.url);
+    let list = Object.entries(tradesDB).map(([id, t]) => ({ id, ...t }));
+    list = list.filter(t => t.status === 'open' || t.posterId === user.id || t.responderId === user.id);
+    if (mine) list = list.filter(t => t.posterId === user.id || t.responderId === user.id);
+    if (pending) list = list.filter(t => t.status === 'pending' && t.posterId === user.id);
+    list.sort((a, b) => b.createdAt - a.createdAt);
+    return sendJson(res, 200, { trades: list });
+  }
+
+  if (route === '/api/discord/trades/create' && req.method === 'POST') {
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in' });
+    rememberUser(user);
+    const body = await readJsonBody(req);
+    const offering = cleanTradeCards(body.offering);
+    const wanting = cleanTradeCards(body.wanting);
+    if (!offering.length && !wanting.length) return sendJson(res, 400, { error: 'empty_trade' });
+    const t = {
+      id: tradeId(), posterId: user.id, posterName: user.username, posterAvatar: user.avatar || '',
+      kind: body.kind === 'want' ? 'want' : 'offer',
+      offering, wanting,
+      createdAt: Date.now(), expiresAt: Date.now() + TRADE_EXPIRE_MS,
+      status: 'open',
+      responderId: '', responderName: '', responderAvatar: '', responderOffer: [],
+    };
+    tradesDB[t.id] = t;
+    saveTrades();
+    console.log(`[trades] ${user.username} posted ${t.kind} ${t.id}`);
+    return sendJson(res, 200, { ok: true, trade: t });
+  }
+
+  if (route.startsWith('/api/discord/trades/') && req.method === 'POST') {
+    const parts = route.split('/'); // ['', 'api', 'discord', 'trades', id, action]
+    const id = parts[4], action = parts[5];
+    if (id === 'create') return sendJson(res, 404, { error: 'not found' });
+    const user = verifySession(parseCookies(req).session);
+    if (!user) return sendJson(res, 401, { error: 'not_signed_in' });
+    const t = tradesDB[id];
+    if (!t) return sendJson(res, 404, { error: 'not_found' });
+    if (action === 'respond') {
+      if (t.status !== 'open') return sendJson(res, 400, { error: 'not_open' });
+      if (t.posterId === user.id) return sendJson(res, 400, { error: 'self_respond' });
+      const body = await readJsonBody(req);
+      const responderOffer = cleanTradeCards(body.offering);
+      if (!responderOffer.length) return sendJson(res, 400, { error: 'empty_offer' });
+      t.responderId = user.id; t.responderName = user.username; t.responderAvatar = user.avatar || '';
+      t.responderOffer = responderOffer; t.status = 'pending';
+      saveTrades();
+      console.log(`[trades] ${user.username} responded to ${t.id} (pending poster confirm)`);
+      return sendJson(res, 200, { ok: true, trade: t });
+    }
+    if (action === 'confirm') {
+      if (t.status !== 'pending') return sendJson(res, 400, { error: 'not_pending' });
+      if (t.posterId !== user.id) return sendJson(res, 403, { error: 'not_poster' });
+      t.status = 'completed';
+      saveTrades();
+      console.log(`[trades] ${user.username} completed ${t.id}`);
+      return sendJson(res, 200, { ok: true, trade: t });
+    }
+    if (action === 'decline' || action === 'cancel') {
+      if (t.posterId !== user.id && t.responderId !== user.id) return sendJson(res, 403, { error: 'not_party' });
+      if (t.status === 'completed' || t.status === 'expired') return sendJson(res, 400, { error: 'final' });
+      t.status = 'cancelled';
+      saveTrades();
+      console.log(`[trades] ${user.username} cancelled ${t.id}`);
+      return sendJson(res, 200, { ok: true, trade: t });
+    }
+    return sendJson(res, 400, { error: 'bad_action' });
+  }
+
   return false; // not a discord route
 }
 
 function serveStatic(req, res, url) {
   let rel = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
   // Never serve server-side/private files
-  if (/(^|\/)(discord-server\.js|\.env[^/]*|DISCORD_SETUP\.md|friends\.json|signed_stock\.json|leaderboard\.json)$/.test(rel)) {
+  if (/(^|\/)(discord-server\.js|\.env[^/]*|DISCORD_SETUP\.md|friends\.json|signed_stock\.json|leaderboard\.json|trades\.json)$/.test(rel)) {
     res.writeHead(404); return res.end('Not found');
   }
   const file = path.join(ROOT, path.normalize(rel));
