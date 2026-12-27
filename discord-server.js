@@ -172,7 +172,7 @@ function cleanTradeCard(c) {
   if (!name) return null;
   return {
     name, rarity: LEADERBOARD_RARITIES.includes(c.rarity) ? c.rarity : 'Common',
-    edition: LEADERBOARD_EDITIONS.includes(c.edition) ? c.edition : '',
+    edition: cleanEditionJoined(c.editions || c.edition),
     type: cleanStr(c.type || '', 40),
     img: (typeof c.img === 'string' && !c.img.startsWith('data:')) ? cleanStr(c.img, 300) : '',
   };
@@ -216,6 +216,19 @@ function cleanCount(v, max) {
 }
 const LEADERBOARD_RARITIES = ['Common', 'Uncommon', 'Rare', 'Epic', 'Legendary', 'Mythic'];
 const LEADERBOARD_EDITIONS = ['Foil', 'Holo', 'FullArt', 'Golden', 'Signed'];
+
+// Accept an edition array (['Foil', 'Golden']), a single edition name, or a
+// joined key ("Foil+Golden" as the frontend sends). Return validated names.
+function cleanEditionSet(v) {
+  if (Array.isArray(v)) return v.filter(e => typeof e === 'string' && LEADERBOARD_EDITIONS.includes(e));
+  if (typeof v !== 'string' || !v) return [];
+  return v.split('+').map(s => s.trim()).filter(e => LEADERBOARD_EDITIONS.includes(e));
+}
+function cleanEditionJoined(v) {
+  const set = [...new Set(cleanEditionSet(v))];
+  return set.length ? set.slice().sort().join('+') : '';
+}
+
 function cleanBestRoll(b) {
   if (!b || typeof b !== 'object') return null;
   const name = cleanStr(b.name, 80);
@@ -224,7 +237,7 @@ function cleanBestRoll(b) {
   return {
     name,
     rarity: LEADERBOARD_RARITIES.includes(b.rarity) ? b.rarity : 'Common',
-    edition: LEADERBOARD_EDITIONS.includes(b.edition) ? b.edition : '',
+    edition: cleanEditionJoined(b.editions || b.edition),
     type: cleanStr(b.type, 40),
     img: rawImg.startsWith('data:') ? '' : cleanStr(rawImg, 300), // long data-URL art isn't stored; the game falls back to type art
   };
