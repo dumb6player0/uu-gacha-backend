@@ -787,6 +787,15 @@ async function handleDiscord(req, res, url) {
       const body = await readJsonBody(req);
       const responderOffer = cleanTradeCards(body.offering);
       if (!responderOffer.length) return sendJson(res, 400, { error: 'empty_offer' });
+      // The responder's offer must include every card the poster wants.
+      if ((t.wanting || []).length) {
+        const offerCounts = {};
+        for (const c of responderOffer) { const k = c.name + '|' + (c.edition || ''); offerCounts[k] = (offerCounts[k] || 0) + 1; }
+        const needCounts = {};
+        for (const c of t.wanting) { const k = c.name + '|' + (c.edition || ''); needCounts[k] = (needCounts[k] || 0) + 1; }
+        const missing = Object.entries(needCounts).filter(([k, n]) => (offerCounts[k] || 0) < n);
+        if (missing.length) return sendJson(res, 400, { error: 'offer must include the cards the poster wants' });
+      }
       t.responderId = user.id; t.responderName = user.username; t.responderAvatar = user.avatar || '';
       t.responderOffer = responderOffer; t.status = 'pending';
       saveTrades();
